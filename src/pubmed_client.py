@@ -76,7 +76,8 @@ class PubMedClient:
         art = article.find(".//Article")
         if art is None:
             return None
-        title = self._get_text(art.find("ArticleTitle"))
+        title_el = art.find("ArticleTitle")
+        title = " ".join("".join(title_el.itertext()).split()) if title_el is not None else ""
         abstract = self._join_texts(art.findall(".//AbstractText"))
         journal = self._get_text(art.find(".//Journal/Title"))
         journal_pub_date = art.find(".//JournalIssue/PubDate")
@@ -84,7 +85,7 @@ class PubMedClient:
         pub_date = self._extract_pub_date(journal_pub_date) or self._extract_pub_date(
             art.find(".//ArticleDate")
         )
-        pmid_el = article.find(".//PMID")
+        pmid_el = article.find("./MedlineCitation/PMID")
         pmid = self._get_text(pmid_el)
         link = f"https://pubmed.ncbi.nlm.nih.gov/{pmid}/" if pmid else ""
         author_elements = art.findall(".//Author")

@@ -4,6 +4,7 @@ import json
 import os
 import re
 from dataclasses import dataclass
+from html import escape
 from pathlib import Path
 from typing import Iterable, List, Sequence
 
@@ -21,6 +22,25 @@ DEFAULT_REQUIRED_SECTIONS = [
     "今週の Top Picks",
     "総括・編集後記",
 ]
+TOP_PICKS = DEFAULT_REQUIRED_SECTIONS[0]
+_PMID = re.compile(r"[1-9][0-9]*")
+_SECTION = re.compile(r"^[ \t]{0,3}##[ \t]+(.+?)\s*$")
+_PICK_ID = re.compile(r"^###[ \t]+PMID:[ \t]*([1-9][0-9]*)[ \t]*$", re.IGNORECASE)
+_PICK = re.compile(
+    r"^###[ \t]+.+?\s+\(PMID:\s*(?:([1-9][0-9]*)"
+    r"|\[([1-9][0-9]*)\]\([^\s()]+\))\s*\)"
+    r"(?:\s+\(\[PubMed\]\([^\s()]+\)\))?\s*$",
+    re.IGNORECASE,
+)
+
+
+def _pubmed_link(pmid: str) -> str:
+    return f"https://pubmed.ncbi.nlm.nih.gov/{pmid}/"
+
+
+def _markdown_title(title: str) -> str:
+    title = escape(" ".join(title.split()), quote=False)
+    return re.sub(r"([\\\[\]*_\x60])", r"\\\1", title)
 DEFAULT_TEMPLATE_PATH = (
     Path(__file__).resolve().parents[1] / "configs" / "base" / "newsletter_template.yaml"
 )
@@ -70,22 +90,77 @@ class NewsletterGenerator:
         self.temperature = template.temperature
 
     def generate(self, papers: Sequence[PubMedPaper], today_str: str, *, max_retries: int = 2) -> str:
-        if not papers:
-            raise ValueError("papers must not be empty")
+        records = self._source_records(papers)
+        papers = list(records.values())
         payload = self._build_payload(papers, today_str)
         last_error: Exception | None = None
         for attempt in range(max_retries + 1):
             try:
                 text = self._invoke(payload)
+                if not self._has_required_sections(text, self.template.required_sections):
+                    raise ValueError("Generated content missing required sections")
+                return self._render_top_picks(text, records)
             except Exception as exc:  # noqa: BLE001
                 last_error = exc
-            else:
-                if self._has_required_sections(text, self.template.required_sections):
-                    return text.strip()
-                last_error = RuntimeError("Generated content missing required sections")
             payload["generationConfig"]["temperature"] = max(0.0, self.temperature - 0.05 * (attempt + 1))
         fallback = self._build_fallback_content(papers, today_str, last_error)
         return fallback
+
+    @staticmethod
+    def _source_records(papers: Sequence[PubMedPaper]) -> dict[str, PubMedPaper]:
+        records: dict[str, PubMedPaper] = {}
+        for paper in papers:
+            if not _PMID.fullmatch(paper.pmid) or not paper.title.strip():
+                continue
+            prior = records.setdefault(paper.pmid, paper)
+            if prior != paper:
+                raise ValueError(f"Conflicting PubMed records for PMID {paper.pmid}")
+        if not records:
+            raise ValueError("No PubMed records with a valid PMID and title")
+        return records
+
+    def _render_top_picks(self, markdown: str, records: dict[str, PubMedPaper]) -> str:
+        """Use Gemini's selected PMIDs and prose, not its titles or URLs."""
+        variants = {
+            self._normalize_for_section_match(value) for value in self._section_variants(TOP_PICKS)
+        }
+        lines = markdown.strip().splitlines()
+        inside = False
+        found = False
+        seen: set[str] = set()
+        for index, line in enumerate(lines):
+            if re.match(r"^[ \t]{0,3}(?:\x60{3,}|~{3,})", line):
+                raise ValueError("Generated newsletter contains a fenced code block")
+            section = _SECTION.fullmatch(line)
+            if section:
+                inside = self._normalize_for_section_match(section[1]) in variants
+                if inside:
+                    if found:
+                        raise ValueError("Generated newsletter repeats the Top Picks section")
+                    found = True
+                    lines[index] = f"## {TOP_PICKS}"
+            elif re.match(r"^[ \t]{0,3}#{1,6}\s+", line):
+                if not inside:
+                    if re.search(r"\bPMID\s*:", line, flags=re.IGNORECASE):
+                        raise ValueError("Generated paper heading is outside Top Picks")
+                    continue
+                heading = line.lstrip()
+                id_only = _PICK_ID.fullmatch(heading)
+                legacy = _PICK.fullmatch(heading)
+                if id_only:
+                    pmid = id_only[1]
+                elif legacy and len(re.findall(r"\bPMID:", heading, flags=re.IGNORECASE)) == 1:
+                    pmid = legacy[1] or legacy[2]
+                else:
+                    raise ValueError("Top Pick heading is missing a valid PMID")
+                if pmid not in records or pmid in seen:
+                    raise ValueError("Top Picks contains an unknown or duplicate PMID")
+                seen.add(pmid)
+                title = _markdown_title(records[pmid].title)
+                lines[index] = f"### {title} (PMID: [{pmid}]({_pubmed_link(pmid)}))"
+        if not 1 <= len(seen) <= self.template.top_picks_max:
+            raise ValueError("Generated newsletter has an invalid number of Top Picks")
+        return "\n".join(lines)
 
     def _build_payload(self, papers: Sequence[PubMedPaper], today_str: str) -> dict:
         paper_dicts = [paper.to_dict() for paper in papers]
@@ -172,7 +247,7 @@ class NewsletterGenerator:
         ]
         # Top picks fallback
         lines.append("## 今週の Top Picks (Fallback)")
-        highlighted = papers[: self.template.top_picks_max]
+        highlighted = list(self._source_records(papers).values())[: self.template.top_picks_max]
         if not highlighted:
             lines.append("- 今週は該当論文が取得できませんでした。")
         else:
@@ -183,7 +258,7 @@ class NewsletterGenerator:
                 if paper.pub_year:
                     meta_parts.append(str(paper.pub_year))
                 meta = ", ".join(meta_parts) if meta_parts else "N/A"
-                bullet = f"- [{paper.title}]({paper.link}) — {meta}"
+                bullet = f"- [{_markdown_title(paper.title)}]({_pubmed_link(paper.pmid)}) — {meta}"
                 if paper.abstract:
                     bullet += f"\n  - {paper.abstract[:140]}..."
                 lines.append(bullet)
